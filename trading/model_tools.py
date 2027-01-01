@@ -1,4 +1,6 @@
 from math import ceil
+import io
+import zipfile
 import numpy as np
 from datetime import datetime, timedelta, timezone
 import yfinance as yf
@@ -286,6 +288,177 @@ def _fetch_binance(symbol, days, interval, age_days, retry_limit, end_time, fail
     return data
 
 
+def _fetch_binance_vision(symbol, days, interval, age_days, retry_limit, end_time, fail_fast=False):
+    if "min" in interval:
+        interval = interval.replace("min", "m")
+    elif "hour" in interval:
+        interval = interval.replace("hour", "h")
+    elif "day" in interval:
+        interval = interval.replace("day", "d")
+    elif "week" in interval:
+        interval = interval.replace("week", "w")
+    elif "month" in interval:
+        interval = interval.replace("month", "M")
+
+    binance_symbol = symbol.replace("-", "").upper()
+    base_url = "https://data.binance.vision/"
+    end_ts = pd.Timestamp(end_time)
+    if end_ts.tzinfo is not None:
+        end_ts = end_ts.tz_convert("UTC").tz_localize(None)
+    start_ts = end_ts - pd.Timedelta(days=days)
+    start_date = start_ts.date()
+    end_date = end_ts.date()
+
+    def monthly_url(period):
+        return (
+            f"{base_url}data/spot/monthly/klines/{binance_symbol}/{interval}/"
+            f"{binance_symbol}-{interval}-{period}.zip"
+        )
+
+    def daily_url(date_str):
+        return (
+            f"{base_url}data/spot/daily/klines/{binance_symbol}/{interval}/"
+            f"{binance_symbol}-{interval}-{date_str}.zip"
+        )
+
+    tasks = []
+    for period in pd.period_range(start=start_date, end=end_date, freq="M"):
+        m_start = period.start_time.date()
+        m_end = period.end_time.date()
+        if m_start >= start_date and m_end <= end_date:
+            tasks.append(("monthly", monthly_url(period), str(period)))
+        else:
+            for day in pd.date_range(max(m_start, start_date), min(m_end, end_date), freq="D"):
+                ds = day.strftime("%Y-%m-%d")
+                tasks.append(("daily", daily_url(ds), ds))
+
+    async def download_all(download_tasks):
+        semaphore = asyncio.Semaphore(8)
+        connector = aiohttp.TCPConnector(limit=8)
+        timeout = aiohttp.ClientTimeout(total=120)
+
+        async def download_one(session, task):
+            kind, url, key = task
+            async with semaphore:
+                for attempt in range(retry_limit + 1):
+                    try:
+                        async with session.get(url) as response:
+                            if response.status == 404:
+                                return task, None
+                            response.raise_for_status()
+                            return task, await response.read()
+                    except Exception as e:
+                        if attempt < retry_limit:
+                            await asyncio.sleep(0.5 * (attempt + 1))
+                        elif fail_fast:
+                            raise
+                        else:
+                            print(f"[yellow]Data Vision error {key}: {e}[/yellow]")
+                            return task, None
+            return task, None
+
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            return await asyncio.gather(
+                *[download_one(session, task) for task in download_tasks]
+            )
+
+    def run_download(download_tasks):
+        if not download_tasks:
+            return []
+        try:
+            return asyncio.run(download_all(download_tasks))
+        except RuntimeError:
+            import concurrent.futures
+
+            def run_async_in_thread():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    return loop.run_until_complete(download_all(download_tasks))
+                finally:
+                    loop.close()
+
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                future = executor.submit(run_async_in_thread)
+                return future.result()
+
+    def parse_zip(content):
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            csv_names = [n for n in archive.namelist() if n.lower().endswith(".csv")]
+            if not csv_names:
+                return pd.DataFrame()
+            raw = pd.read_csv(archive.open(csv_names[0]), header=None, low_memory=False)
+        if raw.empty:
+            return pd.DataFrame()
+        first = str(raw.iloc[0, 0]).strip()
+        if not first.replace(".", "", 1).isdigit():
+            raw = raw.iloc[1:].reset_index(drop=True)
+        if raw.shape[1] < 6:
+            return pd.DataFrame()
+        raw = raw.iloc[:, :6].copy()
+        raw.columns = ["Datetime", "Open", "High", "Low", "Close", "Volume"]
+        raw["Datetime"] = pd.to_numeric(raw["Datetime"], errors="coerce")
+        raw = raw.dropna(subset=["Datetime"])
+        if raw.empty:
+            return pd.DataFrame()
+        ts = raw["Datetime"].to_numpy(dtype=np.int64)
+        max_ts = int(np.max(ts))
+        if max_ts > 10**17:
+            unit = "ns"
+        elif max_ts > 10**14:
+            unit = "us"
+        elif max_ts > 10**11:
+            unit = "ms"
+        else:
+            unit = "s"
+        raw["Datetime"] = pd.to_datetime(raw["Datetime"], unit=unit)
+        for col in ("Open", "High", "Low", "Close", "Volume"):
+            raw[col] = pd.to_numeric(raw[col], errors="coerce")
+        return raw.dropna(subset=["Open", "High", "Low", "Close"])
+
+    frames = []
+    results = run_download(tasks)
+    missing_months = []
+    for (kind, url, key), content in results:
+        if content is None:
+            if kind == "monthly":
+                missing_months.append(key)
+            continue
+        frame = parse_zip(content)
+        if not frame.empty:
+            frames.append(frame)
+
+    if missing_months:
+        fallback_tasks = []
+        for period_str in missing_months:
+            period = pd.Period(period_str, freq="M")
+            for day in pd.date_range(max(period.start_time.date(), start_date),
+                                     min(period.end_time.date(), end_date), freq="D"):
+                ds = day.strftime("%Y-%m-%d")
+                fallback_tasks.append(("daily", daily_url(ds), ds))
+        for _, content in run_download(fallback_tasks):
+            if content is None:
+                continue
+            frame = parse_zip(content)
+            if not frame.empty:
+                frames.append(frame)
+
+    columns = ["Datetime", "Open", "High", "Low", "Close", "Volume"]
+    if not frames:
+        return pd.DataFrame(columns=columns)
+    data = pd.concat(frames, ignore_index=True)
+    data.drop_duplicates(subset="Datetime", inplace=True)
+    data.sort_values("Datetime", inplace=True)
+    data = data.loc[(data["Datetime"] >= start_ts) & (data["Datetime"] <= end_ts)]
+    data.reset_index(inplace=True, drop=True)
+    data["HL2"] = (data["High"] + data["Low"]) / 2
+    data["OHLC4"] = (data["Open"] + data["High"] + data["Low"] + data["Close"]) / 4
+    data["HLC3"] = (data["High"] + data["Low"] + data["Close"]) / 3
+    if data.empty:
+        print(f"[red]No data retrieved for {binance_symbol}[/red]")
+    return data
+
+
 def _fetch_jupiter(symbol, days, interval, age_days, retry_limit, end_time, fail_fast=False):
     if "minute" in interval:
         interval = interval.replace("minute", "m")
@@ -525,6 +698,19 @@ def fetch_data(
                 fail_fast,
             )
 
+    elif data_source == "binance_vision":
+
+        def fetch_one(name):
+            return _fetch_binance_vision(
+                name,
+                days,
+                interval,
+                age_days,
+                retry_limit,
+                anchored_end_time,
+                fail_fast,
+            )
+
     elif data_source == "jupiter":
 
         def fetch_one(name):
@@ -540,7 +726,7 @@ def fetch_data(
 
     else:
         raise ValueError(
-            f"Unknown data_source: {data_source}. Choose from 'binance', 'jupiter', 'yfinance'."
+            f"Unknown data_source: {data_source}. Choose from 'binance', 'binance_vision', 'jupiter', 'yfinance'."
         )
 
     data = fetch_one(symbol)
