@@ -11,7 +11,7 @@ pip install -e trading
 
 All dependencies are declared in `pyproject.toml` and installed automatically.
 
-on python 3.11
+on python 3.15
 </details>
 
 ## Table of Contents

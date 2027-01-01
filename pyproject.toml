@@ -15,7 +15,6 @@ dependencies = [
     "plotly",
     "scikit-learn",
     "scipy",
-    "hmmlearn",
     "optuna",
     "optunahub",
     "lightgbm",

@@ -60,8 +60,21 @@ def make_compare(left: ast.expr, operator: ast.cmpop, right: ast.expr) -> ast.Co
         comparators=[right]
     )
 
-def get_indicators(exclude: list[str] = ["hma", "percent_rank", "ichimoku"]): ### excluded indicators are leaky
-    """ Get indicator functions from ta module """
+DEFAULT_EXCLUDED_INDICATORS = (
+    "hma",
+    "percent_rank",
+    "ichimoku_tenkan",
+    "ichimoku_kijun",
+    "ichimoku_senkou_a",
+    "ichimoku_senkou_b",
+    "ichimoku_chikou",
+)
+
+
+def get_indicators(exclude: list[str] | None = None): ### excluded indicators are leaky
+    """Get indicator functions from ta module."""
+    if exclude is None:
+        exclude = DEFAULT_EXCLUDED_INDICATORS
     exclude_set = set(exclude)
     indicators = []
     for name in registered_param_specs.keys():

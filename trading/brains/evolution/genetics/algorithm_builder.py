@@ -9,7 +9,15 @@ from .param_space import registered_param_specs, ParamSpec
 from .tools import *
 
 FUNCTIONAL_ALIAS = "ta"  # module alias for technical analysis functions
-EXCLUDED_INDICATORS = ()
+EXCLUDED_INDICATORS = (
+    "hma",
+    "percent_rank",
+    "ichimoku_tenkan",
+    "ichimoku_kijun",
+    "ichimoku_senkou_a",
+    "ichimoku_senkou_b",
+    "ichimoku_chikou",
+)
 _INDICATORS_CACHE = None
 
 
@@ -1059,7 +1067,6 @@ class Genome:
             args=func_args,
             body=body,
             decorator_list=[],
-            type_ignores=[],
         )  # default func name is strategy
 
         return func_ast, algorithm_parameter_specs
