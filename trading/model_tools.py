@@ -131,8 +131,125 @@ def ta_transform(data: pd.DataFrame, add_ticker: str):
     return result
 
 
-def _fetch_yfinance(symbol, days, interval, age_days):
-    end_date = datetime.now() - timedelta(days=age_days)
+OUTPUT_COLUMNS = ["Datetime", "Open", "High", "Low", "Close", "Volume"]
+
+_INTERVAL_SECONDS = {
+    "1s": 1,
+    "1m": 60,
+    "3m": 180,
+    "5m": 300,
+    "15m": 900,
+    "30m": 1800,
+    "1h": 3600,
+    "2h": 7200,
+    "4h": 14400,
+    "6h": 21600,
+    "8h": 28800,
+    "12h": 43200,
+    "1d": 86400,
+    "3d": 259200,
+    "1w": 604800,
+    "1M": 2592000,
+}
+
+
+def _normalize_interval_string(interval):
+    value = str(interval).strip()
+    if "minute" in value:
+        value = value.replace("minute", "m")
+    elif "min" in value:
+        value = value.replace("min", "m")
+    elif "hour" in value:
+        value = value.replace("hour", "h")
+    elif "day" in value:
+        value = value.replace("day", "d")
+    elif "week" in value:
+        value = value.replace("week", "w")
+    elif "month" in value:
+        value = value.replace("month", "M")
+    return value
+
+
+def _interval_seconds(interval):
+    return _INTERVAL_SECONDS.get(_normalize_interval_string(interval))
+
+
+def _parse_utc_naive(value):
+    ts = pd.Timestamp(value)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("UTC").tz_localize(None)
+    return ts
+
+
+def _normalize_ohlcv(data, source="unknown", keep_extra=False):
+    """Normalize any source frame to the standard OHLCV schema (UTC-naive)."""
+    if data is None:
+        return pd.DataFrame(columns=OUTPUT_COLUMNS)
+    df = pd.DataFrame(data).copy()
+    if df.empty:
+        return pd.DataFrame(columns=OUTPUT_COLUMNS)
+
+    rename = {}
+    for col in df.columns:
+        low = str(col).strip().lower()
+        if low in ("datetime", "date", "index", "timestamp") and "Datetime" not in rename.values():
+            rename[col] = "Datetime"
+        elif low == "open":
+            rename[col] = "Open"
+        elif low == "high":
+            rename[col] = "High"
+        elif low == "low":
+            rename[col] = "Low"
+        elif low == "close":
+            rename[col] = "Close"
+        elif low == "volume":
+            rename[col] = "Volume"
+    df = df.rename(columns=rename)
+    if "Datetime" not in df.columns:
+        raise ValueError(f"Missing Datetime column in {source} payload: {list(df.columns)}")
+    missing = [c for c in OUTPUT_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns for {source}: {missing}")
+
+    df["Datetime"] = pd.to_datetime(df["Datetime"], utc=True, errors="coerce")
+    df["Datetime"] = df["Datetime"].dt.tz_convert("UTC").dt.tz_localize(None)
+    df = df.loc[df["Datetime"].notna()].copy()
+    for col in ("Open", "High", "Low", "Close", "Volume"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.sort_values("Datetime").reset_index(drop=True)
+    if keep_extra:
+        extra_cols = [c for c in df.columns if c not in OUTPUT_COLUMNS]
+        return df[OUTPUT_COLUMNS + extra_cols]
+    return df[OUTPUT_COLUMNS]
+
+
+def _run_async(factory):
+    """Run an async callable, falling back to a worker thread in running loops."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(factory())
+
+    import concurrent.futures
+
+    def run_in_thread():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            return loop.run_until_complete(factory())
+        finally:
+            loop.close()
+
+    with concurrent.futures.ThreadPoolExecutor() as executor:
+        return executor.submit(run_in_thread).result()
+
+
+def _fetch_yfinance(symbol, days, interval, age_days, retry_limit=None, end_time=None, fail_fast=False):
+    if end_time is not None:
+        end_ts = _parse_utc_naive(end_time)
+        end_date = end_ts.to_pydatetime()
+    else:
+        end_date = datetime.now() - timedelta(days=age_days)
     start_date = end_date - timedelta(days=days)
 
     data = yf.download(
@@ -149,156 +266,112 @@ def _fetch_yfinance(symbol, days, interval, age_days):
     if isinstance(data.columns, pd.MultiIndex):
         data.columns = data.columns.droplevel(1)
     data.reset_index(inplace=True)
-    data.rename(columns={"index": "Datetime"}, inplace=True)
-    data.rename(columns={"Date": "Datetime"}, inplace=True)
+    data.rename(columns={"index": "Datetime", "Date": "Datetime"}, inplace=True)
     return pd.DataFrame(data)
 
 
 def _fetch_binance(symbol, days, interval, age_days, retry_limit, end_time, fail_fast=False):
-    if "min" in interval:
-        interval = interval.replace("min", "m")
-    elif "hour" in interval:
-        interval = interval.replace("hour", "h")
-    elif "day" in interval:
-        interval = interval.replace("day", "d")
-    elif "week" in interval:
-        interval = interval.replace("week", "w")
-    elif "month" in interval:
-        interval = interval.replace("month", "M")
-
+    interval = _normalize_interval_string(interval)
     binance_symbol = symbol.replace("-", "").upper()
-    chunks = ceil(days * 1.44)
+    interval_sec = _interval_seconds(interval)
+    if interval_sec is None:
+        raise ValueError(f"Unsupported Binance interval: {interval}")
+    chunk_seconds = 1000 * interval_sec
+    chunks = max(1, ceil(float(days) * 86400.0 / chunk_seconds))
+
+    if end_time is None:
+        end_time = datetime.now(timezone.utc) - timedelta(days=age_days)
+    else:
+        end_time = _parse_utc_naive(end_time).to_pydatetime().replace(tzinfo=timezone.utc)
 
     async def download_chunk(session, chunk_index, semaphore):
         async with semaphore:
-            retries = 0
-            chunk_end_time = (
-                end_time
-                - timedelta(minutes=1000 * chunk_index)
-            )
-            start_time = chunk_end_time - timedelta(minutes=1000)
+            chunk_end_time = end_time - timedelta(seconds=chunk_seconds * chunk_index)
+            chunk_start_time = chunk_end_time - timedelta(seconds=chunk_seconds)
             params = {
                 "symbol": binance_symbol,
                 "interval": interval,
-                "startTime": int(start_time.timestamp() * 1000),
+                "startTime": int(chunk_start_time.timestamp() * 1000),
                 "endTime": int(chunk_end_time.timestamp() * 1000),
                 "limit": 1000,
             }
             url = "https://api.binance.com/api/v3/klines"
-
-            while retries <= retry_limit:
+            attempt = 0
+            while True:
                 try:
                     async with session.get(url, params=params) as response:
+                        if response.status in (429, 418):
+                            if attempt >= retry_limit:
+                                raise RuntimeError(
+                                    f"Binance chunk {chunk_index} rate-limited HTTP {response.status}"
+                                )
+                            retry_after = response.headers.get("Retry-After") if response.headers else None
+                            if retry_after is not None:
+                                try:
+                                    delay = float(retry_after)
+                                except (TypeError, ValueError):
+                                    delay = min(60.0, 1.0 * (2 ** attempt))
+                            else:
+                                delay = min(60.0, 1.0 * (2 ** attempt))
+                            attempt += 1
+                            await asyncio.sleep(max(0.0, delay))
+                            continue
                         response.raise_for_status()
                         request_data = await response.json()
-                        break
+                        return chunk_index, request_data
+                except RuntimeError:
+                    raise
                 except Exception as e:
-                    if fail_fast:
-                        raise Exception(
-                            f"Error fetching {binance_symbol} chunk {chunk_index}: {e}"
-                        )
-                    if retries < retry_limit:
-                        retries += 1
-                        await asyncio.sleep(0.5)
-                    else:
-                        raise Exception(
-                            f"Error fetching {binance_symbol} chunk {chunk_index} after {retry_limit} retries: {e}"
-                        )
-
-            records = [
-                {
-                    "Datetime": int(kline[0]) / 1000,
-                    "Open": float(kline[1]),
-                    "High": float(kline[2]),
-                    "Low": float(kline[3]),
-                    "Close": float(kline[4]),
-                    "Volume": float(kline[5]),
-                }
-                for kline in request_data
-            ]
-
-            return chunk_index, pd.DataFrame(records)
+                    if attempt >= retry_limit:
+                        raise RuntimeError(
+                            f"Binance chunk {chunk_index} failed after {retry_limit + 1} attempts: {e}"
+                        ) from e
+                    attempt += 1
+                    await asyncio.sleep(min(60.0, 1.0 * (2 ** (attempt - 1))))
 
     async def download_all_chunks():
-        chunk_results = []
-        max_concurrent = min(25, chunks)
-        semaphore = asyncio.Semaphore(max_concurrent)
-
+        max_concurrent = min(6, chunks)
         connector = aiohttp.TCPConnector(limit=max_concurrent)
         timeout = aiohttp.ClientTimeout(total=30)
+        semaphore = asyncio.Semaphore(max_concurrent)
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            results = await asyncio.gather(
+                *[download_chunk(session, x, semaphore) for x in range(chunks)],
+                return_exceptions=True,
+            )
+        errors = [r for r in results if isinstance(r, Exception)]
+        if errors:
+            raise RuntimeError(
+                f"Binance data incomplete: {len(errors)}/{chunks} chunks failed; first error: {errors[0]}"
+            ) from errors[0]
+        return results
 
-        progress_bar = tqdm(total=chunks, desc="BINANCE PROGRESS")
-        async with aiohttp.ClientSession(
-            connector=connector, timeout=timeout
-        ) as session:
-            tasks = [download_chunk(session, x, semaphore) for x in range(chunks)]
-            for coro in asyncio.as_completed(tasks):
-                try:
-                    chunk_index, temp_data = await coro
-                    chunk_results.append((chunk_index, temp_data))
-                    progress_bar.update(1)
-                except Exception as e:
-                    if fail_fast:
-                        progress_bar.close()
-                        raise
-                    print(f"[red]Error downloading chunk: {e}[/red]")
-                    progress_bar.update(1)
+    chunk_results = _run_async(download_all_chunks)
 
-        progress_bar.close()
-        return chunk_results
-
-    try:
-        chunk_results = asyncio.run(download_all_chunks())
-    except RuntimeError:
-        # jupyter notebooks
-        import concurrent.futures
-        
-        def run_async_in_thread():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            try:
-                return loop.run_until_complete(download_all_chunks())
-            finally:
-                loop.close()
-        
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(run_async_in_thread)
-            chunk_results = future.result()
-    data = (
-        pd.concat(
-            [df for _, df in sorted(chunk_results, key=lambda x: x[0])],
-            ignore_index=True,
-        )
-        if chunk_results
-        else pd.DataFrame(
-            columns=["Datetime", "Open", "High", "Low", "Close", "Volume"]
-        )
-    )
+    records = []
+    for chunk_index, request_data in sorted(chunk_results, key=lambda x: x[0]):
+        for kline in request_data:
+            records.append({
+                "Datetime": int(kline[0]) / 1000,
+                "Open": float(kline[1]),
+                "High": float(kline[2]),
+                "Low": float(kline[3]),
+                "Close": float(kline[4]),
+                "Volume": float(kline[5]),
+            })
+    data = pd.DataFrame(records, columns=OUTPUT_COLUMNS)
     if not data.empty:
         data["Datetime"] = pd.to_datetime(data["Datetime"], unit="s")
+        data.drop_duplicates(subset="Datetime", inplace=True)
         data.sort_values("Datetime", inplace=True)
         data.reset_index(drop=True, inplace=True)
-
-        data["HL2"] = (data["High"] + data["Low"]) / 2
-        data["OHLC4"] = (data["Open"] + data["High"] + data["Low"] + data["Close"]) / 4
-        data["HLC3"] = (data["High"] + data["Low"] + data["Close"]) / 3
     else:
         print(f"[red]No data retrieved for {binance_symbol}[/red]")
-
     return data
 
 
 def _fetch_binance_vision(symbol, days, interval, age_days, retry_limit, end_time, fail_fast=False):
-    if "min" in interval:
-        interval = interval.replace("min", "m")
-    elif "hour" in interval:
-        interval = interval.replace("hour", "h")
-    elif "day" in interval:
-        interval = interval.replace("day", "d")
-    elif "week" in interval:
-        interval = interval.replace("week", "w")
-    elif "month" in interval:
-        interval = interval.replace("month", "M")
+    interval = _normalize_interval_string(interval)
 
     binance_symbol = symbol.replace("-", "").upper()
     base_url = "https://data.binance.vision/"
@@ -333,8 +406,8 @@ def _fetch_binance_vision(symbol, days, interval, age_days, retry_limit, end_tim
                 tasks.append(("daily", daily_url(ds), ds))
 
     async def download_all(download_tasks):
-        semaphore = asyncio.Semaphore(8)
-        connector = aiohttp.TCPConnector(limit=8)
+        semaphore = asyncio.Semaphore(6)
+        connector = aiohttp.TCPConnector(limit=6)
         timeout = aiohttp.ClientTimeout(total=120)
 
         async def download_one(session, task):
@@ -345,11 +418,21 @@ def _fetch_binance_vision(symbol, days, interval, age_days, retry_limit, end_tim
                         async with session.get(url) as response:
                             if response.status == 404:
                                 return task, None
+                            if response.status in (429, 418):
+                                retry_after = response.headers.get("Retry-After") if response.headers else None
+                                try:
+                                    delay = float(retry_after) if retry_after is not None else min(60.0, 1.0 * (2 ** attempt))
+                                except (TypeError, ValueError):
+                                    delay = min(60.0, 1.0 * (2 ** attempt))
+                                if attempt < retry_limit:
+                                    await asyncio.sleep(max(0.0, delay))
+                                    continue
+                                raise RuntimeError(f"Data Vision HTTP {response.status}")
                             response.raise_for_status()
                             return task, await response.read()
                     except Exception as e:
                         if attempt < retry_limit:
-                            await asyncio.sleep(0.5 * (attempt + 1))
+                            await asyncio.sleep(min(60.0, 1.0 * (2 ** attempt)))
                         elif fail_fast:
                             raise
                         else:
@@ -365,22 +448,7 @@ def _fetch_binance_vision(symbol, days, interval, age_days, retry_limit, end_tim
     def run_download(download_tasks):
         if not download_tasks:
             return []
-        try:
-            return asyncio.run(download_all(download_tasks))
-        except RuntimeError:
-            import concurrent.futures
-
-            def run_async_in_thread():
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                try:
-                    return loop.run_until_complete(download_all(download_tasks))
-                finally:
-                    loop.close()
-
-            with concurrent.futures.ThreadPoolExecutor() as executor:
-                future = executor.submit(run_async_in_thread)
-                return future.result()
+        return _run_async(lambda: download_all(download_tasks))
 
     def parse_zip(content):
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
@@ -443,35 +511,20 @@ def _fetch_binance_vision(symbol, days, interval, age_days, retry_limit, end_tim
             if not frame.empty:
                 frames.append(frame)
 
-    columns = ["Datetime", "Open", "High", "Low", "Close", "Volume"]
     if not frames:
-        return pd.DataFrame(columns=columns)
+        return pd.DataFrame(columns=OUTPUT_COLUMNS)
     data = pd.concat(frames, ignore_index=True)
     data.drop_duplicates(subset="Datetime", inplace=True)
     data.sort_values("Datetime", inplace=True)
     data = data.loc[(data["Datetime"] >= start_ts) & (data["Datetime"] <= end_ts)]
     data.reset_index(inplace=True, drop=True)
-    data["HL2"] = (data["High"] + data["Low"]) / 2
-    data["OHLC4"] = (data["Open"] + data["High"] + data["Low"] + data["Close"]) / 4
-    data["HLC3"] = (data["High"] + data["Low"] + data["Close"]) / 3
     if data.empty:
         print(f"[red]No data retrieved for {binance_symbol}[/red]")
     return data
 
 
 def _fetch_jupiter(symbol, days, interval, age_days, retry_limit, end_time, fail_fast=False):
-    if "minute" in interval:
-        interval = interval.replace("minute", "m")
-    elif "min" in interval:
-        interval = interval.replace("min", "m")
-    elif "hour" in interval:
-        interval = interval.replace("hour", "h")
-    elif "day" in interval:
-        interval = interval.replace("day", "d")
-    elif "week" in interval:
-        interval = interval.replace("week", "w")
-    elif "month" in interval:
-        interval = interval.replace("month", "M")
+    interval = _normalize_interval_string(interval)
 
     jupiter_intervals = {
         "1m": ("1_MINUTE", 60),
@@ -576,46 +629,32 @@ def _fetch_jupiter(symbol, days, interval, age_days, retry_limit, end_time, fail
         progress_bar.close()
         return chunk_results
 
-    try:
-        chunk_results = asyncio.run(download_all_chunks())
-    except RuntimeError:
-        # jupyter notebooks
-        import concurrent.futures
-
-        def run_async_in_thread():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            try:
-                return loop.run_until_complete(download_all_chunks())
-            finally:
-                loop.close()
-
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(run_async_in_thread)
-            chunk_results = future.result()
+    chunk_results = _run_async(download_all_chunks)
     data = (
         pd.concat(
             [df for _, df in sorted(chunk_results, key=lambda x: x[0])],
             ignore_index=True,
         )
         if chunk_results
-        else pd.DataFrame(
-            columns=["Datetime", "Open", "High", "Low", "Close", "Volume"]
-        )
+        else pd.DataFrame(columns=OUTPUT_COLUMNS)
     )
     if not data.empty:
         data["Datetime"] = pd.to_datetime(data["Datetime"], unit="s")
         data.drop_duplicates(subset="Datetime", inplace=True)
         data.sort_values("Datetime", inplace=True)
         data.reset_index(drop=True, inplace=True)
-
-        data["HL2"] = (data["High"] + data["Low"]) / 2
-        data["OHLC4"] = (data["Open"] + data["High"] + data["Low"] + data["Close"]) / 4
-        data["HLC3"] = (data["High"] + data["Low"] + data["Close"]) / 3
     else:
         print(f"[red]No data retrieved for {symbol}[/red]")
 
     return data
+
+
+SOURCE_REGISTRY = {
+    "yfinance": _fetch_yfinance,
+    "binance": _fetch_binance,
+    "binance_vision": _fetch_binance_vision,
+    "jupiter": _fetch_jupiter,
+}
 
 
 def fetch_data(
@@ -629,22 +668,24 @@ def fetch_data(
     retry_limit: int = 3,
     verbose: bool = True,
     fail_fast: bool = False,
+    start=None,
+    end=None,
 ) -> pd.DataFrame:
-    """ """
+    """Fetch OHLCV data with gzip cache, source normalization and validation."""
     if isinstance(symbol, (list, tuple, set)):
         raise TypeError(
             "fetch_data() takes a single symbol; pass additional series with add_symbols=[...]"
         )
+    if data_source not in SOURCE_REGISTRY:
+        raise ValueError(
+            f"Unknown data_source: {data_source}. Choose from {sorted(SOURCE_REGISTRY)}."
+        )
     add_symbols = list(add_symbols) if add_symbols else []
     all_symbols = [symbol] + add_symbols
+    fetch_fn = SOURCE_REGISTRY[data_source]
 
-    (
-        print(
-            f"[yellow]FETCHING DATASET(S) {', '.join(all_symbols)}; {days}d of {interval}[/yellow]"
-        )
-        if verbose
-        else None
-    )
+    if verbose:
+        print(f"[yellow]FETCHING DATASET(S) {', '.join(all_symbols)}; {days}d of {interval}[/yellow]")
 
     appdata = os.getenv("APPDATA")
     if appdata:
@@ -653,81 +694,53 @@ def fetch_data(
         temp_dir = Path.home() / ".local" / "share" / "market_data"
     temp_dir.mkdir(parents=True, exist_ok=True)
 
-    cache_key = f"{'_'.join(all_symbols)}_{days}_{interval}_{age_days}_{data_source}"
-    cache_file = temp_dir / f"{cache_key}.csv"
+    if start is None and end is None:
+        effective_days = days
+        start_ts = end_ts = None
+        end_time = datetime.now(timezone.utc) - timedelta(days=age_days)
+        cache_key = f"{'_'.join(all_symbols)}_{days}_{interval}_{age_days}_{data_source}"
+    else:
+        now_naive = _parse_utc_naive(datetime.now(timezone.utc))
+        end_ts = _parse_utc_naive(end) if end is not None else now_naive - pd.Timedelta(days=age_days)
+        start_ts = _parse_utc_naive(start) if start is not None else end_ts - pd.Timedelta(days=days)
+        if start_ts >= end_ts:
+            raise ValueError(f"start ({start_ts}) must be before end ({end_ts})")
+        effective_days = max((end_ts - start_ts).total_seconds() / 86400.0, 1e-6)
+        end_time = end_ts.tz_localize("UTC").to_pydatetime()
+        cache_key = (
+            f"{'_'.join(all_symbols)}_{start_ts.strftime('%Y%m%d%H%M')}_"
+            f"{end_ts.strftime('%Y%m%d%H%M')}_{interval}_{data_source}"
+        )
 
+    cache_file = temp_dir / f"{cache_key}.csv.gz"
     if os.path.exists(cache_file):
         file_modified_time = datetime.fromtimestamp(os.path.getmtime(cache_file))
         file_age_hours = (datetime.now() - file_modified_time).total_seconds() / 3600
-
         if (file_age_hours < cache_expiry_hours) or (cache_expiry_hours == -1):
             try:
-                cached_data = pd.read_csv(cache_file, parse_dates=["Datetime"])
-                (
+                cached = pd.read_csv(cache_file, compression="gzip")
+                cached = _normalize_ohlcv(cached, data_source, keep_extra=bool(add_symbols))
+                if verbose:
                     print(
-                        f"[blue]USING CACHE {cache_file}[/blue] ({os.path.getsize(cache_file)/(1024**2):.2f} MB {cached_data.shape[0]} bars)"
+                        f"[blue]USING CACHE {cache_file}[/blue] "
+                        f"({os.path.getsize(cache_file)/(1024**2):.2f} MB {len(cached)} bars)"
                     )
-                    if verbose
-                    else None
-                )
-                return cached_data
+                return cached
             except Exception as e:
                 print(f"[yellow]Cache read error: {e}. Fetching fresh data...[/yellow]")
-        else:
+        elif verbose:
             print(
                 f"[yellow]Cache expired ({file_age_hours:.1f} hours old). Fetching fresh data...[/yellow]"
             )
 
-    anchored_end_time = datetime.now(timezone.utc) - timedelta(days=age_days) ### important! ensures no NANs from subtle datetime mismatches
     print("[green]DOWNLOADING DATA[/green]")
-    if data_source == "yfinance":
 
-        def fetch_one(name):
-            return _fetch_yfinance(name, days, interval, age_days)
-
-    elif data_source == "binance":
-
-        def fetch_one(name):
-            return _fetch_binance(
-                name,
-                days,
-                interval,
-                age_days,
-                retry_limit,
-                anchored_end_time,
-                fail_fast,
-            )
-
-    elif data_source == "binance_vision":
-
-        def fetch_one(name):
-            return _fetch_binance_vision(
-                name,
-                days,
-                interval,
-                age_days,
-                retry_limit,
-                anchored_end_time,
-                fail_fast,
-            )
-
-    elif data_source == "jupiter":
-
-        def fetch_one(name):
-            return _fetch_jupiter(
-                name,
-                days,
-                interval,
-                age_days,
-                retry_limit,
-                anchored_end_time,
-                fail_fast,
-            )
-
-    else:
-        raise ValueError(
-            f"Unknown data_source: {data_source}. Choose from 'binance', 'binance_vision', 'jupiter', 'yfinance'."
-        )
+    def fetch_one(name):
+        raw = fetch_fn(name, effective_days, interval, age_days, retry_limit, end_time, fail_fast)
+        df = _normalize_ohlcv(raw, data_source)
+        if start_ts is not None:
+            df = df.loc[(df["Datetime"] >= start_ts) & (df["Datetime"] <= end_ts)].reset_index(drop=True)
+        return df
 
     data = fetch_one(symbol)
     for add_symbol in add_symbols:
@@ -740,15 +753,15 @@ def fetch_data(
         )
         data = pd.concat([data, temp_df], axis=1)
 
-    if not data.empty and len(data) > 0:
+    if not data.empty:
         try:
-            data.to_csv(cache_file, index=False)
+            data.to_csv(cache_file, index=False, compression="gzip")
             print(
-                f"[blue]Data cached to {cache_file}[/blue] ({os.path.getsize(cache_file)/(1024**2):.2f} MB {len(data)} bars)"
+                f"[blue]Data cached to {cache_file}[/blue] "
+                f"({os.path.getsize(cache_file)/(1024**2):.2f} MB {len(data)} bars)"
             )
         except Exception as e:
             print(f"[yellow]Failed to cache data: {e}[/yellow]")
     else:
-        print(f"[yellow]Skipping cache - data is empty[/yellow]")
-
+        print("[yellow]Skipping cache - data is empty[/yellow]")
     return data
